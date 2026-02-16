@@ -6,6 +6,7 @@ package nomad
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -79,6 +80,39 @@ func TestResourceVariable_namespaceChange(t *testing.T) {
 	})
 }
 
+func testResourceVariable_noItems(t *testing.T) {
+	path := acctest.RandomWithPrefix("tf-nomad-test")
+
+	resource.Test(t, resource.TestCase{
+		Providers: testProviders,
+		Steps: []resource.TestStep{
+			{
+				// Verify we get an error if no items or items_ro are present
+				Config:      testResourceVariable_initialConfigNoItems(api.DefaultNamespace, path),
+				ExpectError: regexp.MustCompile("foobarz"),
+			},
+			{
+				// Verify the write only value is added
+				Config: testResourceVariable_initialConfigItemsWO(api.DefaultNamespace, path, "secret1", 0),
+				Check:  testResourceVariable_writeOnlyValue(api.DefaultNamespace, path, "secret1"),
+			},
+			{
+				// Verify a changed wo value does not propogate to state or provider without a new version
+				Config: testResourceVariable_initialConfigItemsWO(api.DefaultNamespace, path, "secret2", 0),
+				Check:  testResourceVariable_writeOnlyValue(api.DefaultNamespace, path, "secret1"),
+			},
+			{
+				// Verify a bumping version propogates new value
+				Config: testResourceVariable_initialConfigItemsWO(api.DefaultNamespace, path, "secret2", 1),
+				Check:  testResourceVariable_writeOnlyValue(api.DefaultNamespace, path, "secret2"),
+			},
+		},
+		CheckDestroy: resource.ComposeTestCheckFunc(
+			testResourceVariable_checkDestroy(api.DefaultNamespace, path),
+		),
+	})
+}
+
 func testResourceVariable_initialConfig(namespace, path string) string {
 	return fmt.Sprintf(`
 resource "nomad_variable" "test" {
@@ -99,6 +133,30 @@ resource nomad_namespace "nomad_var_test" {
 }
 %s
 `, namespace, testResourceVariable_initialConfig("${nomad_namespace.nomad_var_test.name}", path))
+}
+
+func testResourceVariable_initialConfigNoItems(namespace, path string) string {
+	return fmt.Sprintf(`
+resource "nomad_variable" "test" {
+  namespace = "%s"
+  path      = "%s"
+}
+`, namespace, path)
+}
+
+func testResourceVariable_initialConfigItemsWO(namespace, path, value string, version int) string {
+	return fmt.Sprintf(`
+resource "nomad_variable" "test" {
+  namespace = "%s"
+  path      = "%s"
+
+  items_wo = {
+    test_key = "%s"
+  }
+
+  items_wo_version = %d
+}
+`, namespace, path, value, version)
 }
 
 func testResourceVariable_initialCheck(namespace, path string) resource.TestCheckFunc {
@@ -156,5 +214,53 @@ func testResourceVariable_checkDestroy(namespace, path string) resource.TestChec
 		}
 
 		return fmt.Errorf("variable %q has not been deleted.", resourceID)
+	}
+}
+
+func testResourceVariable_writeOnlyValue(namespace, path, value string) resource.TestCheckFunc {
+	return func(s *terraform.State) error {
+		resourceID := path + "@" + namespace
+
+		resourceState := s.Modules[0].Resources["nomad_variable.test"]
+		if resourceState == nil {
+			return errors.New("resource not found in state")
+		}
+
+		instanceState := resourceState.Primary
+		if instanceState == nil {
+			return errors.New("resource has no primary instance")
+		}
+
+		if instanceState.ID != resourceID {
+			return fmt.Errorf("expected ID to be %q, got %q", resourceID, instanceState.ID)
+		}
+
+		if instanceState.Attributes["path"] != path {
+			return fmt.Errorf("expected path to be %q, is %q in state", path, instanceState.Attributes["path"])
+		}
+
+		if instanceState.Attributes["namespace"] != namespace {
+			return fmt.Errorf("expected namespace to be %q, is %q in state", namespace, instanceState.Attributes["description"])
+		}
+
+		if _, ok := instanceState.Attributes["items"]; ok {
+			return fmt.Errorf("expected items to be missing for write-only attributes")
+		}
+
+		if _, ok := instanceState.Attributes["items_wo"]; ok {
+			return fmt.Errorf("expected items to be missing for write-only attributes")
+		}
+
+		client := testProvider.Meta().(ProviderConfig).client
+		variable, _, err := client.Variables().Read(path, &api.QueryOptions{Namespace: namespace})
+		if err != nil {
+			return fmt.Errorf("error reading back variable %q: %s", resourceID, err)
+		}
+
+		if actualValue, ok := variable.Items["test_key"]; !ok || value != actualValue {
+			return fmt.Errorf("expected value to be %q, is %q in API", value, actualValue)
+		}
+
+		return nil
 	}
 }

@@ -4,6 +4,7 @@
 package nomad
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -26,6 +27,39 @@ var (
 	validVariablePath = regexp.MustCompile("^[a-zA-Z0-9-_~/]+$")
 )
 
+func AtLeastOneOf(paths ...cty.Path) schema.ValidateRawResourceConfigFunc {
+	return func(ctx context.Context, req schema.ValidateResourceConfigFuncRequest, resp *schema.ValidateResourceConfigFuncResponse) {
+		// Iterate through paths and use req.RawConfig.GetAttr to check to see if values are set
+		missing := diag.Diagnostics{}
+		foundOne := false
+		pathNames := []string{}
+
+		for _, path := range paths {
+			pathNames = append(pathNames, fmt.Sprintf("%s", path))
+
+			if value, err := path.Apply(req.RawConfig); !value.IsNull() && err == nil {
+				foundOne = true
+			} else {
+				missing = append(missing, diag.Diagnostic{
+					Severity: diag.Error,
+					Summary:  "one or more required fields not set",
+					Detail: fmt.Sprintf(
+						"At least one of the following paths must be configured: %s.\n\nThe specified resources do not match any of these paths.",
+						strings.Join(pathNames, ", "),
+					),
+					AttributePath: path,
+				})
+			}
+
+			if !foundOne {
+				resp.Diagnostics = missing
+			}
+
+			return
+		}
+	}
+}
+
 func resourceVariable() *schema.Resource {
 	return &schema.Resource{
 		Create: resourceVariableWrite,
@@ -37,6 +71,8 @@ func resourceVariable() *schema.Resource {
 		Importer: &schema.ResourceImporter{
 			StateContext: schema.ImportStatePassthroughContext,
 		},
+
+		ValidateRawResourceConfigFuncs: []schema.ValidateRawResourceConfigFunc{},
 
 		Schema: map[string]*schema.Schema{
 			"path": {
@@ -54,10 +90,24 @@ func resourceVariable() *schema.Resource {
 				Default:     api.DefaultNamespace,
 			},
 			"items": {
-				Description: "A map of strings to be added as items in the variable",
-				Type:        schema.TypeMap,
-				Required:    true,
-				Sensitive:   true,
+				Description:   "A map of strings to be added as items in the variable",
+				Type:          schema.TypeMap,
+				Optional:      true,
+				Sensitive:     true,
+				ConflictsWith: []string{"items_wo"},
+			},
+			"items_wo": {
+				Description:   "A map of strings to be added as items in the variable",
+				Type:          schema.TypeMap,
+				Optional:      true,
+				Sensitive:     true,
+				ConflictsWith: []string{"items"},
+			},
+			"items_wo_version": {
+				Description:  "An integer version to set when replacing the write only items map",
+				Type:         schema.TypeInt,
+				Optional:     true,
+				RequiredWith: []string{"items_wo"},
 			},
 		},
 	}
@@ -72,7 +122,13 @@ func resourceVariableWrite(d *schema.ResourceData, meta any) error {
 		Items:     make(map[string]string),
 	}
 
+	// Since items and items_wo are mutually exclusive, this might be empty
 	for name, value := range d.Get("items").(map[string]any) {
+		variable.Items[name] = value.(string)
+	}
+
+	// We won't worry about collisions with items because they are mutually exclusive
+	for name, value := range d.Get("items_wo").(map[string]any) {
 		variable.Items[name] = value.(string)
 	}
 
@@ -107,6 +163,16 @@ func resourceVariableDelete(d *schema.ResourceData, meta any) error {
 
 func resourceVariableRead(d *schema.ResourceData, meta any) error {
 	client := meta.(ProviderConfig).client
+
+	if !d.HasChangesExcept("items_wo_version") {
+		if _, ok := d.GetOk("items_wo_version"); ok {
+			log.Printf("[DEBUG] Skipping read since changes to items are write-only")
+		} else {
+			log.Printf("[DEBUG] No values changed in state, no need to read")
+		}
+
+		return nil
+	}
 
 	path := d.Get("path").(string)
 	ns := d.Get("namespace").(string)
